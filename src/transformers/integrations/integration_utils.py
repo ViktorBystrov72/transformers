@@ -236,7 +236,29 @@ def run_hp_search_optuna(trainer, n_trials: int, direction: str, **kwargs) -> Be
     import optuna
     from accelerate.utils.memory import release_memory
 
+    study = None
     if trainer.args.process_index == 0:
+        timeout = kwargs.pop("timeout", None)
+        n_jobs = kwargs.pop("n_jobs", 1)
+        gc_after_trial = kwargs.pop("gc_after_trial", False)
+        catch = kwargs.pop("catch", ())
+        directions = direction if isinstance(direction, list) else None
+        direction = None if directions is not None else direction
+        study = optuna.create_study(direction=direction, directions=directions, **kwargs)
+
+    if trainer._hp_search_reducer is not None:
+        study_directions = study.directions if study is not None else []
+        if trainer.args.world_size > 1:
+            if trainer.args.parallel_mode != ParallelMode.DISTRIBUTED:
+                raise RuntimeError("only support DDP optuna HPO for ParallelMode.DISTRIBUTED currently.")
+            broadcast_directions = [study_directions]
+            torch.distributed.broadcast_object_list(broadcast_directions, src=0)
+            study_directions = broadcast_directions[0]
+        if len(study_directions) != 1:
+            raise ValueError("objective_scope='best' requires a single-objective Optuna study.")
+        trainer._hp_search_reducer = min if study_directions[0] == optuna.study.StudyDirection.MINIMIZE else max
+
+    if study is not None:
 
         def _objective(trial: optuna.Trial, checkpoint_dir=None):
             checkpoint = None
@@ -264,15 +286,10 @@ def run_hp_search_optuna(trainer, n_trials: int, direction: str, **kwargs) -> Be
             trainer.model_wrapped, trainer.model = release_memory(trainer.model_wrapped, trainer.model)
             trainer.accelerator.clear()
 
+            if trainer._hp_search_reducer is not None and not np.isfinite(trainer.objective):
+                raise optuna.TrialPruned("No finite objective was reported during this trial.")
             return trainer.objective
 
-        timeout = kwargs.pop("timeout", None)
-        n_jobs = kwargs.pop("n_jobs", 1)
-        gc_after_trial = kwargs.pop("gc_after_trial", False)
-        catch = kwargs.pop("catch", ())
-        directions = direction if isinstance(direction, list) else None
-        direction = None if directions is not None else direction
-        study = optuna.create_study(direction=direction, directions=directions, **kwargs)
         study.optimize(
             _objective, n_trials=n_trials, timeout=timeout, n_jobs=n_jobs, gc_after_trial=gc_after_trial, catch=catch
         )
@@ -340,6 +357,8 @@ def run_hp_search_ray(trainer, n_trials: int, direction: str, **kwargs) -> BestR
             local_trainer.objective = local_trainer.compute_objective(metrics)
 
             metrics.update({"objective": local_trainer.objective, "done": True})
+            if local_trainer._hp_search_reducer is not None and np.isfinite(local_trainer.objective):
+                metrics["hp_search/finite_objective"] = local_trainer.objective
 
             with tempfile.TemporaryDirectory() as temp_checkpoint_dir:
                 local_trainer._tune_save_checkpoint(checkpoint_dir=temp_checkpoint_dir)
@@ -433,9 +452,19 @@ def run_hp_search_ray(trainer, n_trials: int, direction: str, **kwargs) -> BestR
         num_samples=n_trials,
         **kwargs,
     )
-    ray_scope = os.getenv("RAY_SCOPE", "last")
-    best_trial = analysis.get_best_trial(metric="objective", mode=direction[:3], scope=ray_scope)
-    best_run = BestRun(best_trial.trial_id, best_trial.last_result["objective"], best_trial.config, analysis)
+    if trainer._hp_search_reducer is None:
+        best_trial = analysis.get_best_trial(
+            metric="objective", mode=direction[:3], scope=os.getenv("RAY_SCOPE", "last")
+        )
+        objective = best_trial.last_result["objective"]
+    else:
+        # Ray includes NaNs when updating the extrema for a reported metric.
+        metric = "hp_search/finite_objective"
+        best_trial = analysis.get_best_trial(metric=metric, mode=direction[:3], scope="all")
+        if best_trial is None or metric not in best_trial.metric_analysis:
+            raise ValueError("No Ray Tune trial reported a finite objective.")
+        objective = best_trial.metric_analysis[metric][direction[:3]]
+    best_run = BestRun(best_trial.trial_id, objective, best_trial.config, analysis)
     if _tb_writer is not None:
         trainer.add_callback(_tb_writer)
     return best_run
@@ -446,27 +475,33 @@ def run_hp_search_wandb(trainer, n_trials: int, direction: str, **kwargs) -> Bes
         raise ImportError("This function needs wandb installed: `pip install wandb`")
     import wandb
 
-    # add WandbCallback if not already added in trainer callbacks
-    reporting_to_wandb = False
-    for callback in trainer.callback_handler.callbacks:
-        if isinstance(callback, WandbCallback):
-            reporting_to_wandb = True
-            break
-    if not reporting_to_wandb:
-        trainer.add_callback(WandbCallback())
-    trainer.args.report_to = ["wandb"]
     best_trial = {"run_id": None, "objective": None, "hyperparameters": None}
     sweep_id = kwargs.pop("sweep_id", None)
     project = kwargs.pop("project", None)
     name = kwargs.pop("name", None)
     entity = kwargs.pop("entity", None)
     metric = kwargs.pop("metric", "eval/loss")
+    if trainer._hp_search_reducer is not None:
+        metric = "hp_search/best_objective"
 
-    sweep_config = trainer.hp_space(None)
-    sweep_config["metric"]["goal"] = direction
-    sweep_config["metric"]["name"] = metric
-    if name:
-        sweep_config["name"] = name
+    validated_sweep_path = None
+    if sweep_id and trainer._hp_search_reducer is not None:
+        overrides = {key: value for key, value in (("entity", entity), ("project", project)) if value is not None}
+        existing_sweep = wandb.Api(overrides=overrides).sweep(sweep_id)
+        existing_metric = existing_sweep.config.get("metric") or {}
+        if existing_metric.get("name") != metric or existing_metric.get("goal", "minimize") != direction:
+            raise ValueError(
+                f"objective_scope='best' requires a W&B sweep configured with metric {metric!r} and goal {direction!r}. "
+                f"Sweep {sweep_id!r} uses {existing_metric}."
+            )
+        validated_sweep_path = f"{existing_sweep.entity}/{existing_sweep.project}/{existing_sweep.id}"
+
+    # add WandbCallback if not already added in trainer callbacks
+    wandb_callback = next((cb for cb in trainer.callback_handler.callbacks if isinstance(cb, WandbCallback)), None)
+    if wandb_callback is None:
+        wandb_callback = WandbCallback()
+        trainer.add_callback(wandb_callback)
+    trainer.args.report_to = ["wandb"]
 
     def _objective():
         run = wandb.run if wandb.run else wandb.init()
@@ -476,17 +511,25 @@ def run_hp_search_wandb(trainer, n_trials: int, direction: str, **kwargs) -> Bes
 
         trainer.objective = None
 
-        trainer.train(resume_from_checkpoint=None, trial=vars(config)["_items"])
+        wandb_callback._sweep_run = run
+        try:
+            trainer.train(resume_from_checkpoint=None, trial=vars(config)["_items"])
+        finally:
+            wandb_callback._sweep_run = None
         # If there hasn't been any evaluation during the training loop.
         if getattr(trainer, "objective", None) is None:
             metrics = trainer.evaluate()
             trainer.objective = trainer.compute_objective(metrics)
             format_metrics = rewrite_logs(metrics)
-            if metric not in format_metrics:
+            if trainer._hp_search_reducer is None and metric not in format_metrics:
                 logger.warning(
                     f"Provided metric {metric} not found. This might result in unexpected sweeps charts. The available"
                     f" metrics are {format_metrics.keys()}"
                 )
+        if trainer._hp_search_reducer is not None:
+            if not np.isfinite(trainer.objective):
+                return trainer.objective
+            run.log({metric: trainer.objective})
         best_score = False
         if best_trial["run_id"] is not None:
             if direction == "minimize":
@@ -502,8 +545,12 @@ def run_hp_search_wandb(trainer, n_trials: int, direction: str, **kwargs) -> Bes
         return trainer.objective
 
     if not sweep_id:
+        sweep_config = trainer.hp_space(None).copy()
+        sweep_config["metric"] = {**sweep_config["metric"], "goal": direction, "name": metric}
+        if name:
+            sweep_config["name"] = name
         sweep_id = wandb.sweep(sweep_config, project=project, entity=entity)
-    else:
+    elif validated_sweep_path is None:
         import wandb.env
 
         if entity:
@@ -511,8 +558,10 @@ def run_hp_search_wandb(trainer, n_trials: int, direction: str, **kwargs) -> Bes
         wandb.env.set_project(project)
 
     logger.info(f"wandb sweep id - {sweep_id}")
-    wandb.agent(sweep_id, function=_objective, count=n_trials)
+    wandb.agent(validated_sweep_path or sweep_id, function=_objective, count=n_trials)
 
+    if trainer._hp_search_reducer is not None and best_trial["run_id"] is None:
+        raise ValueError("No W&B sweep run reported a finite objective.")
     return BestRun(best_trial["run_id"], best_trial["objective"], best_trial["hyperparameters"], sweep_id)
 
 
@@ -706,6 +755,7 @@ class WandbCallback(TrainerCallback):
 
         self._wandb = wandb
         self._initialized = False
+        self._sweep_run = None
         self._log_model = WandbLogModel(os.getenv("WANDB_LOG_MODEL", "false"))
 
     def setup(self, args, state, model, **kwargs):
@@ -828,7 +878,8 @@ class WandbCallback(TrainerCallback):
             return
         hp_search = state.is_hyper_param_search
         if hp_search:
-            self._wandb.finish()
+            if self._wandb.run is not self._sweep_run:
+                self._wandb.finish()
             self._initialized = False
             args.run_name = None
         if not self._initialized:

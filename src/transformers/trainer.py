@@ -32,7 +32,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator, Mapping
 from functools import partial
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 
 # Integrations must be imported before ML frameworks:
@@ -617,6 +617,7 @@ class Trainer:
         self.is_in_train = False  # True between train() entry and exit
         self.hp_name = None  # Set by hyperparameter_search() to label the trial
         self.hp_search_backend = None  # Set by hyperparameter_search() (optuna / ray / wandb)
+        self._hp_search_reducer = None
         # Per-process FLOP counter; accumulated into self.state.total_flos then reset
         self.current_flos = 0
         # Set True by _setup_loggers() on first call to self.log()
@@ -4559,6 +4560,7 @@ class Trainer:
         direction: str | list[str] = "minimize",
         backend: str | HPSearchBackend | None = None,
         hp_name: Callable[["optuna.Trial"], str] | None = None,
+        objective_scope: Literal["last", "best"] = "last",
         **kwargs,
     ) -> BestRun | list[BestRun]:
         """
@@ -4596,6 +4598,13 @@ class Trainer:
                 on which one is installed. If all are installed, will default to optuna.
             hp_name (`Callable[["optuna.Trial"], str]]`, *optional*):
                 A function that defines the trial/run name. Will default to None.
+            objective_scope (`str`, *optional*, defaults to `"last"`):
+                Use the final evaluation objective of each trial (`"last"`) or its best evaluation objective in
+                the optimization direction (`"best"`). The latter requires a single objective and ignores non-finite values.
+                For Ray Tune, `"last"` preserves the trial-selection scope configured with `RAY_SCOPE`, if set;
+                `"best"` selects and returns the best finite objective regardless of `RAY_SCOPE`.
+                W&B sweeps with `"best"` optimize the dedicated `hp_search/best_objective` metric, including when
+                `metric` names a raw evaluation metric. An existing sweep must use this metric and the same direction.
             kwargs (`dict[str, Any]`, *optional*):
                 Additional keyword arguments for each backend:
 
@@ -4617,7 +4626,10 @@ class Trainer:
         backend = HPSearchBackend(backend)
         backend_obj = ALL_HYPERPARAMETER_SEARCH_BACKENDS[backend]()
         backend_obj.ensure_available()
-        self.hp_search_backend = backend
+        if objective_scope not in ("last", "best"):
+            raise ValueError("objective_scope must be 'last' or 'best'.")
+        if objective_scope == "best" and direction not in ("minimize", "maximize"):
+            raise ValueError("objective_scope='best' requires a single optimization direction.")
         if self.model_init is None:
             raise RuntimeError(
                 "To use hyperparameter search, you need to pass your model through a model_init function."
@@ -4626,11 +4638,14 @@ class Trainer:
         self.hp_space = backend_obj.default_hp_space if hp_space is None else hp_space
         self.hp_name = hp_name
         self.compute_objective = default_compute_objective if compute_objective is None else compute_objective
-
-        best_run = backend_obj.run(self, n_trials, direction, **kwargs)
-
-        self.hp_search_backend = None
-        return best_run
+        self.hp_search_backend = backend
+        if objective_scope == "best":
+            self._hp_search_reducer = min if direction == "minimize" else max
+        try:
+            return backend_obj.run(self, n_trials, direction, **kwargs)
+        finally:
+            self.hp_search_backend = None
+            self._hp_search_reducer = None
 
     def call_model_init(self, trial: "optuna.Trial | dict[str, Any] | None" = None) -> nn.Module:
         """Invoke `model_init` to get a fresh model instance, optionally conditioned on a hyperparameter trial."""
@@ -4708,12 +4723,22 @@ class Trainer:
         if self.hp_search_backend is None or trial is None:
             return
         metrics = metrics.copy()
-        self.objective = self.compute_objective(metrics)
+        objective = self.compute_objective(metrics)
+        if (
+            self._hp_search_reducer is not None
+            and self.hp_search_backend != HPSearchBackend.RAY
+            and self.objective is not None
+            and math.isfinite(self.objective)
+        ):
+            if math.isfinite(objective):
+                self.objective = self._hp_search_reducer(self.objective, objective)
+        else:
+            self.objective = objective
         if self.hp_search_backend == HPSearchBackend.OPTUNA:
             import optuna
 
             if hasattr(trial, "study") and not trial.study._is_multi_objective():
-                trial.report(self.objective, step)
+                trial.report(objective, step)
                 if trial.should_prune():
                     self.callback_handler.on_train_end(self.args, self.state, self.control)
                     raise optuna.TrialPruned()
@@ -4725,7 +4750,9 @@ class Trainer:
                 if self.control.should_save:
                     self._tune_save_checkpoint(checkpoint_dir=temp_checkpoint_dir)
                     checkpoint = ray.tune.Checkpoint.from_directory(temp_checkpoint_dir)
-                metrics["objective"] = self.objective
+                metrics["objective"] = objective
+                if self._hp_search_reducer is not None and math.isfinite(objective):
+                    metrics["hp_search/finite_objective"] = objective
                 ray.tune.report(metrics, checkpoint=checkpoint)
 
     def _tune_save_checkpoint(self, checkpoint_dir: str) -> None:

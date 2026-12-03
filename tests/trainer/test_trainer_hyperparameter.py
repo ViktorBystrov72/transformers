@@ -42,6 +42,37 @@ class TrainerHyperParameterOptunaIntegrationTest(unittest.TestCase):
         self.n_epochs = args.num_train_epochs
         self.batch_size = args.train_batch_size
 
+    def test_best_objective_within_each_trial(self):
+        import optuna
+
+        values = iter([8.0, 2.0, 6.0, 4.0])
+        storage = optuna.storages.InMemoryStorage()
+        optuna.create_study(storage=storage, study_name="best-objective", direction="maximize")
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            trainer = get_regression_trainer(
+                output_dir=tmp_dir,
+                eval_strategy="steps",
+                eval_steps=1,
+                save_strategy="no",
+                max_steps=2,
+                model_init=lambda: RegressionPreTrainedModel(RegressionModelConfig()),
+            )
+            best = trainer.hyperparameter_search(
+                backend="optuna",
+                hp_space=lambda trial: {},
+                compute_objective=lambda metrics: next(values),
+                n_trials=2,
+                objective_scope="best",
+                storage=storage,
+                study_name="best-objective",
+                load_if_exists=True,
+            )
+
+        trials = optuna.load_study(storage=storage, study_name="best-objective").trials
+        self.assertEqual([trial.value for trial in trials], [8.0, 6.0])
+        self.assertEqual(trials[0].intermediate_values, {1: 8.0, 2: 2.0})
+        self.assertEqual((best.run_id, best.objective), ("0", 8.0))
+
     def test_hyperparameter_search(self):
         class MyTrialShortNamer(TrialShortNamer):
             DEFAULTS = {"a": 0, "b": 0}
